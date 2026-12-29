@@ -13,7 +13,9 @@ HOME = Path(__file__).resolve().parent
 BASE = HOME.parent
 RUNTIME = HOME / "runtime"
 sys.path.insert(0, str(RUNTIME))
-from prolong_data import SAMPLING_POLICY, stage_seed, validate_data  # noqa: E402
+from prolong_data import (  # noqa: E402
+    LEGACY_SAMPLING_POLICY, SAMPLING_POLICY, stage_seed, validate_data,
+)
 
 spec = importlib.util.spec_from_file_location(
     "yarn_prolong_core", BASE / "xpu_launcher/post50.py")
@@ -27,7 +29,7 @@ original_parameters = core.parameters
 def prerequisite(root):
     plan = json.loads((root / "plan.json").read_text())
     if (plan["stages"] != [list(stage) for stage in core.STAGES]
-            or plan["sampling"] != SAMPLING_POLICY):
+            or plan["sampling"] not in (SAMPLING_POLICY, LEGACY_SAMPLING_POLICY)):
         raise ValueError("Incompatible YaRN ProLong plan or sampling policy")
     parent = Path(plan["after_longrope"]).resolve()
     parent.relative_to(HOME / "experiments")
@@ -42,7 +44,7 @@ def prerequisite(root):
 
 
 def parameters(root, stage):
-    values = original_parameters(root, stage)
+    values = original_parameters(root, stage, dataset="prolong")
     manifest = validate_data(root / "data/prolong", core.source(root, stage), stage[0])
     values.update(
         AGPT_DATASET_NAME="prolong", AGPT_DATASET_DIR=str(root / "data/prolong"),

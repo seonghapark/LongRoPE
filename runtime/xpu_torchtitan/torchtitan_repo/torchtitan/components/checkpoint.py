@@ -298,6 +298,18 @@ class CheckpointManager(Configurable):
         keep_every_n_steps: int = 0
         """Permanently retain checkpoints at this interval; 0 disables it."""
 
+        purge_before_milestone: bool = False
+        """Remove rolling checkpoints older than the latest committed milestone."""
+
+        interval_from_milestone: bool = False
+        """Count `interval` from the latest keep_every_n_steps milestone instead of
+        from step 0 (interval 15, milestones 50: 15, 30, 45, 50, 65, 80, 95, 100, ...).
+        Requires keep_every_n_steps > 0 (2026-12-23, 1 h debug-scaling legs)."""
+
+        first_save_step: int = 0
+        """Also save at this step; 0 disables it. An early DCP for runs whose initial
+        HF load leaves too little of a short leg for the first interval."""
+
         load_step: int = -1
         """Load the checkpoint at the specified step. If -1, load the latest
         checkpoint."""
@@ -344,6 +356,10 @@ class CheckpointManager(Configurable):
                 raise ValueError("keep_latest_k cannot be negative.")
             if self.keep_every_n_steps < 0:
                 raise ValueError("keep_every_n_steps cannot be negative.")
+            if self.interval_from_milestone and self.keep_every_n_steps < 1:
+                raise ValueError("interval_from_milestone requires keep_every_n_steps > 0.")
+            if self.first_save_step < 0:
+                raise ValueError("first_save_step cannot be negative.")
             if self.keep_latest_k == 1:
                 raise ValueError(
                     "We need to maintain at least 2 checkpoint replicas, "
@@ -432,6 +448,9 @@ class CheckpointManager(Configurable):
         # Retention Policy (Purge)
         self.keep_latest_k = config.keep_latest_k
         self.keep_every_n_steps = config.keep_every_n_steps
+        self.purge_before_milestone = config.purge_before_milestone
+        self.interval_from_milestone = config.interval_from_milestone
+        self.first_save_step = config.first_save_step
         self.purge_thread: threading.Thread | None = None
         if self.keep_latest_k > 0:
             self.purge_queue = queue.Queue()
@@ -708,6 +727,8 @@ class CheckpointManager(Configurable):
 
         if last_step:
             self._save_last_step(curr_step)
+            if self.purge_before_milestone:
+                self._purge_stale_checkpoints()
             logger.info(
                 f"Last step checkpoint completed in {time.monotonic() - begin:.2f}s"
             )
@@ -1050,7 +1071,21 @@ class CheckpointManager(Configurable):
         if last_step:
             return True
 
-        if curr_step % self.interval == 0:
+        if self.first_save_step and curr_step == self.first_save_step:
+            return True
+
+        if self.interval_from_milestone and self.keep_every_n_steps:
+            # Restart the interval at every milestone (2026-12-23 user schedule
+            # 15, 30, 45, 50, 65, ...: 1 h legs reach the next save after a resume).
+            if (curr_step % self.keep_every_n_steps) % self.interval == 0:
+                return True
+        elif curr_step % self.interval == 0:
+            return True
+
+        # Also save every permanently kept step (PG19 milestones, e.g. every 13
+        # steps), even when it is not a multiple of the rolling interval (e.g.
+        # 5): otherwise keep_every_n_steps could only keep steps never saved.
+        if self.keep_every_n_steps and curr_step % self.keep_every_n_steps == 0:
             return True
 
         return False
@@ -1074,13 +1109,20 @@ class CheckpointManager(Configurable):
         if self._should_purge():
             discovered_checkpoints = []
             for filename in os.listdir(self.folder):
-                match = re.search(r"step-(\d+)", filename)
+                match = re.fullmatch(r"step-(\d+)", filename)
                 if match:
                     path = os.path.join(self.folder, filename)
                     discovered_checkpoints.append((int(match.group(1)), path))
 
             discovered_checkpoints.sort()
             to_delete = discovered_checkpoints[: -1 * self.keep_latest_k]
+            if self.purge_before_milestone and self.keep_every_n_steps:
+                committed = max((step for step, path in discovered_checkpoints
+                                 if step % self.keep_every_n_steps == 0
+                                 and os.path.isfile(os.path.join(path, ".metadata"))), default=0)
+                to_delete = sorted(set(to_delete) | {
+                    (step, path) for step, path in discovered_checkpoints if 0 < step < committed
+                })
 
             for step, path in to_delete:
                 if self.keep_every_n_steps and step % self.keep_every_n_steps == 0:

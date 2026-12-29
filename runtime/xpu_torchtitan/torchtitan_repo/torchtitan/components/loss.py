@@ -21,6 +21,7 @@ from torch.distributed.tensor.experimental import local_map
 from torchtitan.config import CompileConfig, Configurable
 from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
 from torchtitan.distributed.utils import get_spmd_backend
+from torchtitan.tools import loss_diag
 from torchtitan.tools.logging import logger
 
 # PyTorch's default ignore index for cross-entropy loss
@@ -148,16 +149,43 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
 
         # All-reduce max for numerically stable distributed log-softmax.
         local_max = torch.amax(logits_2d, dim=-1, keepdim=True)
+        # Never inside torch.compile: the diagnostics allocate CPU tensors and
+        # sync, which made Inductor emit a CPU C++ kernel that failed to build
+        # (2B runs compile the loss; job 9112636). Eager-only.
+        diag = loss_diag.enabled() and not torch.compiler.is_compiling()
+        if diag:  # AGPT_LOSS_DIAG: this rank's own vocab shard, before the MAX all-reduce
+            _d = {"rows": torch.tensor(logits_2d.shape[0]),
+                  "local_vocab": torch.tensor(local_vocab_size)}
+            _pre_max = local_max.flatten()
+            _row_min = torch.amin(logits_2d, dim=-1)
+            _rows_bad = (~torch.isfinite(_pre_max)) | (~torch.isfinite(_row_min))
+            _first = _rows_bad.to(torch.int8).argmax()
+            _d.update(logit_max=_pre_max.max(), logit_min=_row_min.min(),
+                      logit_max_row=_pre_max.argmax(), logit_rows_nonfinite=_rows_bad.sum(),
+                      logit_first_bad_row=torch.where(_rows_bad.any(), _first,
+                                                      torch.full_like(_first, -1)))
         local_max = funcol.all_reduce(
             local_max, reduceOp=dist.ReduceOp.MAX.name, group=tp_group
         )
+        if diag:
+            _post_max = local_max.flatten()
+            _d.update(max_post_nonfinite=loss_diag.nonfinite(_post_max),
+                      max_post_below_local=(_post_max < _pre_max).sum())
 
         # All-reduce sum over shifted logits for the global softmax denominator.
         shifted = logits_2d - local_max
         shifted_sumexp = torch.sum(torch.exp(shifted), dim=-1, keepdim=True)
+        if diag:
+            _d.update(sumexp_pre_nonfinite=loss_diag.nonfinite(shifted_sumexp),
+                      sumexp_pre_le0=(shifted_sumexp <= 0).sum(),
+                      sumexp_pre_min=shifted_sumexp.min(), sumexp_pre_max=shifted_sumexp.max())
         shifted_sumexp = funcol.all_reduce(
             shifted_sumexp, reduceOp=dist.ReduceOp.SUM.name, group=tp_group
         )
+        if diag:
+            _d.update(sumexp_post_nonfinite=loss_diag.nonfinite(shifted_sumexp),
+                      sumexp_post_le0=(shifted_sumexp <= 0).sum(),
+                      sumexp_post_min=shifted_sumexp.min(), sumexp_post_max=shifted_sumexp.max())
         log_probs = shifted - torch.log(shifted_sumexp)
 
         # Mask labels outside this vocab shard; the TP all-reduce below selects
@@ -171,13 +199,21 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
 
         local_result = torch.gather(log_probs, -1, local_labels.unsqueeze(-1))
         local_result[out_of_range.unsqueeze(-1)] = 0
+        if diag:
+            _d["gather_pre_nonfinite"] = loss_diag.nonfinite(local_result)
         local_result = funcol.all_reduce(
             local_result, reduceOp=dist.ReduceOp.SUM.name, group=tp_group
         )
+        if diag:
+            _d["gather_post_nonfinite"] = loss_diag.nonfinite(local_result)
 
         # Per-token NLL, dropping ignored labels (logprob 0 for ignored).
         result = -local_result.squeeze(-1)
         result = torch.where(labels_1d != IGNORE_INDEX, result, 0)
+        if diag:
+            _d.update(nll_nonfinite=loss_diag.nonfinite(result), nll_max=result.max(),
+                      loss_sum=result.sum(), valid_tokens=(labels_1d != IGNORE_INDEX).sum())
+            loss_diag.emit(_d, rank=dist.get_rank(), tp_rank=tp_rank, logger=logger)
 
         # Save local-shard log probabilities for the fused CE backward.
         ctx.save_for_backward(log_probs, labels_1d)

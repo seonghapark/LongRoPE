@@ -9,6 +9,11 @@ from runtime.prolong_data import SAMPLING_POLICY
 
 
 class YarnProlongTests(unittest.TestCase):
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch("prolong_data.SHARED_SEED_PATH",
+                                Path(temporary) / "shared.json"))
+
     def test_prepare_is_isolated_full_sweep_without_submission(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "yarn"

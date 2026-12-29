@@ -27,7 +27,56 @@ def tag(stage):
     return "_".join(map(str, stage))
 
 
-def model(root, stage, step=400):
+def _plan(root):
+    path = Path(root) / "plan.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def total_steps(root, stage=None):
+    """Final training step of `stage`.
+
+    Plan "stage_steps" ({tag: steps}) overrides the plan-wide "steps", which
+    defaults to the original 400."""
+    plan = _plan(root)
+    steps = plan.get("steps", 400)
+    if stage is not None and tag(stage) in plan.get("stage_steps", {}):
+        steps = plan["stage_steps"][tag(stage)]
+    if type(steps) is not int or steps < 1:
+        raise ValueError(f"Unsupported plan steps: {steps!r}")
+    return steps
+
+
+def milestones(root, stage=None):
+    """Permanent DCP/HF export steps of `stage`.
+
+    Plan "milestone_count" N places N milestones at equal fractions of the
+    stage's own steps (e.g. 8 -> 20..160 for 160 steps); otherwise the plan's
+    "milestones" list, default 50..400."""
+    plan = _plan(root)
+    steps = total_steps(root, stage)
+    if "milestone_count" in plan:
+        count = plan["milestone_count"]
+        if type(count) is not int or count < 1 or steps % count:
+            raise ValueError(f"{steps} steps cannot hold {count} equal milestones")
+        found = tuple(steps // count * k for k in range(1, count + 1))
+    else:
+        found = tuple(plan.get("milestones", MILESTONES))
+    if (not found or list(found) != sorted(set(found)) or found[-1] != steps
+            or any(type(step) is not int or step < 1 for step in found)):
+        raise ValueError(f"Milestones must be increasing and end at step {steps}: {found}")
+    return found
+
+
+def warmup_steps(root, stage=None):
+    """LR warmup override, or None to keep the config default (200)."""
+    plan = _plan(root)
+    if "warmup_fraction" in plan:
+        return int(round(total_steps(root, stage) * plan["warmup_fraction"]))
+    return plan.get("warmup_steps")
+
+
+def model(root, stage, step=None):
+    step = total_steps(root, stage) if step is None else step
     return root / "models" / tag(stage) / f"step-{step}"
 
 
@@ -44,7 +93,7 @@ def source(root, stage):
     return BASE / name
 
 
-def parameters(root, stage):
+def parameters(root, stage, *, dataset="prolong"):
     size, _, length = stage
     cp = ({16384: 1, 32768: 1, 65536: 2, 131072: 4} if size == "2b"
           else {16384: 1, 32768: 2, 65536: 4, 131072: 4})[length]
@@ -54,12 +103,29 @@ def parameters(root, stage):
     load(profile, length=length, source=source(root, stage), searched=True)
     from prolong_data import stage_seed, validate_data
 
-    data = root / "data/prolong"
-    manifest = validate_data(data, model=source(root, stage), size=size)
+    if dataset == "prolong":
+        data = root / "data/prolong"
+        manifest = validate_data(data, model=source(root, stage), size=size)
+        dataset_values = {
+            "AGPT_DATA_SEED": stage_seed(root / "runs" / tag(stage)),
+            "AGPT_TRAIN_TOKENS": sum(s["tokens"][size] for s in manifest["subsets"].values()),
+        }
+    elif dataset == "PG19":
+        data = BASE / "assets/hf/datasets/pg19/data"
+        if not list(data.glob("train-*.parquet")):
+            raise FileNotFoundError(f"PG19 training parquet missing: {data}")
+        # Shared persisted data seed (experiments/SHARED_DATA_SEED.json), the
+        # same for LongRoPE and YaRN. stage_seed() records it in SAMPLING.json
+        # for a fresh stage and returns None only for legacy unseeded
+        # checkpoints, which keep their original order on resume.
+        seed = stage_seed(root / "runs" / tag(stage), dataset="PG19")
+        dataset_values = {"AGPT_DATA_SEED": seed} if seed is not None else {}
+    else:
+        raise ValueError(f"Unsupported dataset: {dataset}")
     return {key: str(value) for key, value in {
         "AGPT_DATASET_DIR": data,
-        "AGPT_DATA_SEED": stage_seed(root / "runs" / tag(stage)),
-        "AGPT_TRAIN_TOKENS": sum(s["tokens"][size] for s in manifest["subsets"].values()),
+        "AGPT_DATASET_NAME": dataset,
+        **dataset_values,
         "LONGROPE_PROFILE": profile,
         "TORCHTITAN_ROOT": LAUNCH / "xpu_torchtitan/torchtitan_repo",
         "AGPT_SIZE": size, "AGPT_SEQ_LEN": length,
@@ -68,7 +134,11 @@ def parameters(root, stage):
         "AGPT_MODEL_IN": source(root, stage),
         "AGPT_FINAL_OUT": model(root, stage),
         "AGPT_RUN_DIR": root / "runs" / tag(stage),
-        "AGPT_CKPT_INTERVAL": 10, "AGPT_KEEP_K": 3, "AGPT_KEEP_EVERY": 50,
+        "AGPT_CKPT_INTERVAL": 10, "AGPT_KEEP_K": 3,
+        "AGPT_KEEP_EVERY": milestones(root, stage)[0],
+        "AGPT_STEPS": total_steps(root, stage),
+        **({"AGPT_WARMUP_STEPS": warmup_steps(root, stage)}
+           if warmup_steps(root, stage) is not None else {}),
         "AGPT_EXPORT": 0, "AGPT_AUTOCHAIN": 0, "AGPT_OOM_FALLBACK": 0,
         "AGPT_TRAIN_TIMEOUT": 3000, "AGPT_WALLTIME_S": 3600,
         "AGPT_SKIP_NONFINITE": 0, "AGPT_NAN_DIAG": 1,
@@ -80,9 +150,18 @@ def parameters(root, stage):
 
 
 def checkpoints(run):
+    import re
+
     found = {}
     for metadata in run.glob("*/step-*/.metadata"):
-        step = int(metadata.parent.name.removeprefix("step-"))
+        # The launcher moves NaN-poisoned steps to <run>/poisoned/step-N.job<id>;
+        # those are not resumable checkpoints and their names are not integers.
+        if metadata.parent.parent.name == "poisoned":
+            continue
+        match = re.fullmatch(r"step-(\d+)", metadata.parent.name)
+        if not match:
+            continue
+        step = int(match.group(1))
         if step in found:
             raise RuntimeError(f"Duplicate checkpoint step {step}")
         found[step] = metadata.parent
@@ -101,18 +180,19 @@ def next_action(root, index):
 
     load(profile, length=stage[2], source=source(root, stage), searched=True)
     available = checkpoints(run)
-    for step in MILESTONES:
+    final = total_steps(root, stage)
+    for step in milestones(root, stage):
         if step in available and not (model(root, stage, step) / "VERIFIED.json").exists():
             return {"index": index, "action": "export", "step": step}
-    if 400 in available:
+    if final in available:
         if not all((model(root, stage, step) / "VERIFIED.json").is_file()
-                   for step in MILESTONES):
+                   for step in milestones(root, stage)):
             raise RuntimeError("Missing milestone checkpoint/export")
         if index + 1 == len(STAGES):
             return None
         return next_action(root, index + 1)
     if (run / "DONE").exists():
-        raise RuntimeError("Training ended before required step 400")
+        raise RuntimeError(f"Training ended before required step {final}")
     return {"index": index, "action": "train"}
 
 
@@ -150,7 +230,7 @@ def checked(command, log, *, cwd=None, timeout=900):
                        check=True, timeout=timeout)
 
 
-def export(root, stage, step):
+def export(root, stage, step, *, export_parameters=None):
     run = root / "runs" / tag(stage)
     checkpoint = checkpoints(run)[step]
     destination = model(root, stage, step)
@@ -161,7 +241,7 @@ def export(root, stage, step):
     parent = source(root, stage)
     env = os.environ.copy()
     env.update(AGPT_OSEXIT_EXPERIMENT="0", AGPT_INDUCTOR_ISOLATE="0")
-    env.update(parameters(root, stage))
+    env.update((parameters if export_parameters is None else export_parameters)(root, stage))
     with (logs / "export.log").open("w") as stream:
         subprocess.run(
             [str(PYTHON), str(LAUNCH / "dcp_to_hf.py"), "--dcp-path", str(checkpoint),
@@ -188,7 +268,8 @@ def export(root, stage, step):
         raise RuntimeError(f"RoPE verification failed: {logs}")
     save(temporary / "VERIFIED.json", {"stage": stage, "step": step,
                                      "checkpoint": str(checkpoint), "parent": str(parent)})
-    (temporary / "TRAINED_STEPS").write_text(f"step-{step} of 400, from {checkpoint}\n")
+    (temporary / "TRAINED_STEPS").write_text(
+        f"step-{step} of {total_steps(root, stage)}, from {checkpoint}\n")
     temporary.rename(destination)
 
 

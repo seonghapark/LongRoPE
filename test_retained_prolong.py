@@ -321,30 +321,140 @@ class DataTests(unittest.TestCase):
                 self.assertEqual(expected["positions"].tolist(), actual["positions"].tolist())
                 self.assertEqual(expected_label.tolist(), actual_label.tolist())
 
-    def test_initial_stage_seed_depends_on_start_time_and_is_reused(self):
-        import hashlib
+    def test_prolong_fast_fetch_keeps_rows_order_and_resume(self):
+        import ctypes
 
-        with tempfile.TemporaryDirectory() as directory, patch("datetime.datetime") as clock:
+        from datasets import Dataset, load_from_disk
+        from datasets.distributed import split_dataset_by_node
+        from torchtitan.hf_datasets import text_datasets
+
+        class Tokenizer:
+            def encode(self, text, **kwargs):
+                return [int(word) for word in text.split()]
+
+        rows = [{"text": " ".join([str(i)] * (i % 5 + 1)), "document_id": f"doc{i}",
+                 "subset": "s"} for i in range(400)]
+        with tempfile.TemporaryDirectory() as directory:
+            # Several memory-mapped Arrow files, like the production cache.
+            Dataset.from_list(rows).save_to_disk(directory, num_shards=4)
+            source = load_from_disk(directory).shuffle(seed=7777)
+            shard = split_dataset_by_node(source.select_columns(["text"]), 1, 3)
+            prefetch = text_datasets._RowPrefetcher(shard, threads=2, depth=8)
+            try:
+                for i in range(len(shard)):
+                    address, length = prefetch.text_range(i)
+                    self.assertEqual(ctypes.string_at(address, length).decode(), shard[i]["text"])
+            finally:
+                prefetch.close()
+
+            def build(fast):
+                with patch.dict(os.environ, AGPT_PROLONG_FAST_FETCH=fast), \
+                        patch("prolong_data.load_text", return_value=source):
+                    return text_datasets.HuggingFaceTextDataset(
+                        "prolong", "unused", Tokenizer(), seq_len=16, dp_rank=1,
+                        dp_world_size=3, infinite=True)
+
+            def take(dataset, fast, count):
+                with patch.dict(os.environ, AGPT_PROLONG_FAST_FETCH=fast):
+                    iterator = iter(dataset)
+                    return [(x["input"].tolist(), x["positions"].tolist(), y.tolist())
+                            for x, y in (next(iterator) for _ in range(count))]
+
+            old, new = build("0"), build("1")
+            self.assertEqual(new._data.column_names, ["text"])
+            self.assertGreater(len(old._data.column_names), 1)
+            self.assertEqual(take(old, "0", 30), take(new, "1", 30))
+            self.assertIsNotNone(new._prefetch)
+            self.assertIsNone(old._prefetch)
+            # A state saved on the old path resumes identically on the new one.
+            resumed = build("1")
+            resumed.load_state_dict(copy.deepcopy(old.state_dict()))
+            self.assertEqual(take(old, "0", 30), take(resumed, "1", 30))
+
+    def test_initial_seed_is_shared_across_methods_models_and_datasets(self):
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            stamp = "2026-11-05T16:04:39.123456+00:00"
-            clock.now.return_value.isoformat.return_value = stamp
-            run = root / "first/2b_shared_16384"
-            seed = stage_seed(run)
-            self.assertEqual(seed, int(hashlib.sha256(
-                f"2b_shared_16384|{stamp}".encode("ascii")).hexdigest()[:8], 16))
-            clock.now.return_value.isoformat.return_value = "2026-11-06T17:05:40.654321+00:00"
-            self.assertEqual(stage_seed(run), seed)
-            clock.now.assert_called_once()
-            later = stage_seed(root / "second/2b_shared_16384")
-            self.assertNotEqual(seed, later)
-            record = json.loads((run / "SAMPLING.json").read_text())
-            self.assertEqual(record["started_at_utc"], stamp)
-            self.assertEqual(record["seed"], seed)
+            with patch("prolong_data.SHARED_SEED_PATH", root / "shared.json"), \
+                    patch("secrets.randbits", return_value=123456) as generate:
+                for method in ("longrope", "yarn"):
+                    for size in ("2b", "20b"):
+                        for dataset in ("prolong", "PG19"):
+                            run = root / method / dataset / f"{size}_shared_16384"
+                            self.assertEqual(stage_seed(run, dataset=dataset), 123456)
+                            self.assertEqual(stage_seed(run, dataset=dataset), 123456)
+                generate.assert_called_once_with(32)
             checkpoint = root / "missing_seed/step-10"
             checkpoint.mkdir(parents=True)
             (checkpoint / ".metadata").touch()
             with self.assertRaisesRegex(ValueError, "existing checkpoint"):
                 stage_seed(root)
+
+    def test_existing_sampling_and_legacy_pg19_checkpoint_are_preserved(self):
+        from prolong_data import LEGACY_SAMPLING_POLICY
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = root / "old_prolong"
+            run.mkdir()
+            record = {"policy": LEGACY_SAMPLING_POLICY, "stage": run.name,
+                      "seed": 987, "started_at_utc": "legacy"}
+            (run / "SAMPLING.json").write_text(json.dumps(record))
+            with patch("prolong_data.shared_seed") as common:
+                self.assertEqual(stage_seed(run), 987)
+                pg19 = root / "old_pg19"
+                (pg19 / "model/step-30").mkdir(parents=True)
+                (pg19 / "model/step-30/.metadata").touch()
+                self.assertIsNone(stage_seed(pg19, dataset="PG19"))
+                common.assert_not_called()
+            self.assertEqual(json.loads((run / "SAMPLING.json").read_text()), record)
+
+    def test_pg19_shared_shuffle_and_resume(self):
+        from datasets import Dataset
+        from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataset
+
+        source = Dataset.from_list([{"text": str(i)} for i in range(100)])
+
+        class Tokenizer:
+            def encode(self, text, **kwargs):
+                return [int(text)] * 3
+
+        with patch("torchtitan.hf_datasets.text_datasets._validate_dataset",
+                   return_value=("unused", lambda path: source, lambda row: row["text"])):
+            with patch.dict(os.environ, {}, clear=True):
+                legacy = HuggingFaceTextDataset("pg19", None, Tokenizer())
+                self.assertEqual(legacy._data["text"], source["text"])
+                legacy_state = legacy.state_dict()
+            with patch.dict(os.environ, {"AGPT_DATA_SEED": "123456"}):
+                dataset = HuggingFaceTextDataset("pg19", None, Tokenizer(),
+                                                seq_len=2, infinite=True)
+                self.assertEqual(dataset._data["text"], source.shuffle(seed=123456)["text"])
+                with self.assertRaisesRegex(ValueError, "seed differs"):
+                    dataset.load_state_dict(legacy_state)
+                dataset.reloop()
+                iterator = iter(dataset)
+                for _ in range(7):
+                    next(iterator)
+                saved = copy.deepcopy(dataset.state_dict())
+                resumed = HuggingFaceTextDataset("pg19", None, Tokenizer(),
+                                                seq_len=2, infinite=True)
+                resumed.load_state_dict(saved)
+                restored = iter(resumed)
+                for _ in range(20):
+                    expected, expected_label = next(iterator)
+                    actual, actual_label = next(restored)
+                    self.assertEqual(expected["input"].tolist(), actual["input"].tolist())
+                    self.assertEqual(expected_label.tolist(), actual_label.tolist())
+
+    def test_pg19_uses_map_style_only_for_new_seeded_runs(self):
+        from torchtitan.hf_datasets.text_datasets import _load_pg19_dataset
+
+        with patch("torchtitan.hf_datasets.text_datasets.load_dataset") as load:
+            with patch.dict(os.environ, {}, clear=True):
+                _load_pg19_dataset("local")
+                self.assertTrue(load.call_args.kwargs["streaming"])
+            with patch.dict(os.environ, {"AGPT_DATA_SEED": "123456"}):
+                _load_pg19_dataset("local")
+                self.assertFalse(load.call_args.kwargs["streaming"])
 
     def test_seed_environment_is_required_and_validated(self):
         with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, "persisted"):

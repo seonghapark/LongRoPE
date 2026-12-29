@@ -54,7 +54,7 @@ from torchtitan.protocols import BaseModel
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.tools import utils
 from torchtitan.tools.logging import logger
-from torchtitan.tools import nan_diag
+from torchtitan.tools import fsdp_tp_sync, loss_diag, nan_diag
 from torchtitan.tools.profiler import Profiler
 
 
@@ -226,7 +226,6 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
     loss_std_convergence_step: int | None
 
     # training time tracking
-    training_start_time: float | None
 
     # Enable debug tracing on failure: https://pytorch.org/docs/stable/elastic/errors.html
     @record
@@ -500,13 +499,25 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         # These attributes must be initialized before checkpoint loading.
         self.step = 0
         self.ntokens_seen = 0
+        self.loss_token_schedule = None
+        budget = os.environ.get("AGPT_LOSS_TOKEN_BUDGET")
+        if budget is not None:
+            budget = int(budget)
+            labels_per_rank = config.training.local_batch_size * config.training.seq_len
+            capacity = batch_degree * labels_per_rank
+            if (budget < 1 or config.training.steps != (budget + capacity - 1) // capacity
+                    or self.gradient_accumulation_steps != 1 or parallel_dims.pp_enabled
+                    or config.training.enable_loss_std_termination):
+                raise ValueError("Exact loss-token budget requires the matching fixed step count, "
+                                 "GAS=1, PP=1, and disabled loss-based early stopping")
+            self.loss_token_schedule = (budget, batch_degree, labels_per_rank)
+            self.loss_token_batch_rank = batch_rank
 
         # Initialize loss convergence tracking
         self.loss_history = deque(maxlen=config.training.loss_std_window)
         self.loss_std_convergence_step = None
 
         # Initialize training time tracking
-        self.training_start_time = None
 
         # build tokenizer with rank 0 priority (download once, all ranks read from cache)
         rank = dist_utils.get_rank()
@@ -517,8 +528,13 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
                 local_files_only=False  # Allow network download
             )
         # All ranks: Wait for rank 0 to complete download
+        # Pin the barrier to this rank's device. Without device_ids the unbound
+        # XCCL group guesses xpu:(rank % devices_per_node); at 8 ranks/node on
+        # 12-tile nodes that differs from LOCAL_RANK on ranks 8-23, creating an
+        # extra communicator and hanging the first checkpoint-load collective
+        # (DistStoreError ... /default_pg/0//xpu//1, jobs 9128041-9128044).
         if torch.distributed.is_initialized():
-            torch.distributed.barrier()
+            torch.distributed.barrier(device_ids=[self.device.index])
         if rank != 0:
             # Other ranks: Load from cached files only (no network fallback)
             self.tokenizer = config.tokenizer.build(
@@ -952,6 +968,14 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         self, data_iterator: Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]]
     ):
         self.optimizers.zero_grad()
+        if loss_diag.enabled():  # AGPT_LOSS_DIAG: tag cross-entropy records with this step
+            loss_diag.set_step(self.step, self.config.dump_folder)
+        if fsdp_tp_sync.enabled() and not getattr(self, "_fsdp_tp_sync_logged", False):
+            # AGPT_FSDP_TP_SYNC: sync FSDP2's post-backward TP redistribute (tools/fsdp_tp_sync.py)
+            logger.info(f"FSDP_TP_SYNC: {fsdp_tp_sync.install()}")
+            self._fsdp_tp_sync_logged = True
+        elif fsdp_tp_sync.enabled():
+            logger.info(f"FSDP_TP_SYNC stats before step {self.step}: {fsdp_tp_sync.summary()}")
         # Save per-optimizer-group learning rates for logging
         lr_metrics = self.lr_schedulers.get_metrics()
 
@@ -961,10 +985,25 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
 
         # Collect all microbatches on CPU and count total valid tokens
         microbatches = []
+        expected = None
         local_valid_tokens = torch.tensor(0, dtype=torch.int64)
         for _microbatch in range(self.gradient_accumulation_steps):
             with sl.log_trace_span("fetching_batch"):
                 input_dict, labels = next(data_iterator)
+                if self.loss_token_schedule is not None:
+                    from prolong_data import loss_token_allowance
+
+                    budget, degree, per_rank = self.loss_token_schedule
+                    expected, keep = loss_token_allowance(
+                        budget, self.step, degree, self.loss_token_batch_rank, per_rank
+                    )
+                    if labels.numel() != per_rank:
+                        raise ValueError(f"Expected {per_rank} labels, got {labels.numel()}")
+                    if keep < per_rank:
+                        shape = labels.shape
+                        labels = labels.reshape(-1).clone()
+                        labels[keep:] = IGNORE_INDEX
+                        labels = labels.view(shape)
                 local_valid_tokens += (labels != IGNORE_INDEX).sum()
                 microbatches.append((input_dict, labels))
         sl.log_trace_scalar({"local_valid_tokens": int(local_valid_tokens)})
@@ -978,6 +1017,9 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
             )
         else:
             global_valid_tokens = float(local_valid_tokens.item())
+        if expected is not None and global_valid_tokens != expected:
+            raise ValueError(f"Step {self.step}: expected {expected} loss tokens, "
+                             f"got {global_valid_tokens}")
 
         # Process each microbatch: move to GPU, forward/backward, then free
         accumulated_losses = []
@@ -1091,7 +1133,9 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
                 # local_avg_loss = local_loss_sum / local_valid_tokens
                 #                = (loss * global_valid_tokens) / local_valid_tokens
                 # global_max_loss = max(local_avg_loss)
-                local_avg_loss = loss * global_valid_tokens / local_valid_tokens
+                denominator = (local_valid_tokens.clamp_min(1) if expected is not None
+                               else local_valid_tokens)
+                local_avg_loss = loss * global_valid_tokens / denominator
                 global_avg_loss, global_max_loss, global_ntokens_seen = (
                     dist_utils.dist_sum(loss, loss_mesh),
                     dist_utils.dist_max(local_avg_loss, loss_mesh),
@@ -1142,9 +1186,6 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         # After checkpoint load: self.step = restored step (e.g. 100), or 0 if fresh.
         loaded_step = self.step
 
-        # Initialize training start time for duration-based checkpoint saving
-        self.training_start_time = time.time()
-
         logger.info(f"Training starts at step {self.step + 1}")
 
         # Log comprehensive hyperparameters. This banner is purely informational
@@ -1175,16 +1216,15 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
                         break
 
                     is_last_step = (self.step == config.training.steps)
-                    # Also mark as last step if we're about to hit duration limit
-                    if not is_last_step and self.training_start_time is not None:
-                        elapsed_seconds = time.time() - self.training_start_time
-                        max_duration_seconds = config.training.max_duration_hours * 3600
-                        is_last_step = elapsed_seconds >= max_duration_seconds
 
                     self.checkpointer.save(
                         self.step,
                         last_step=is_last_step,
                     )
+                    if self.loss_token_schedule is not None and dist_utils.get_rank() == 0:
+                        budget, degree, per_rank = self.loss_token_schedule
+                        logger.info("LOSS_TOKEN_BUDGET step=%d seen=%d target=%d",
+                                    self.step, min(self.step * degree * per_rank, budget), budget)
 
                     # Run validation if validator is available
                     if self.config.validator.enable and self.validator.should_validate(
@@ -1220,20 +1260,6 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
             if self._check_loss_std_convergence():
                 return False
 
-        # Check if training has exceeded duration limit
-        if self.training_start_time is not None:
-            elapsed_seconds = time.time() - self.training_start_time
-            max_duration_seconds = self.config.training.max_duration_hours * 3600
-            if elapsed_seconds >= max_duration_seconds:
-                if torch.distributed.is_initialized() and dist_utils.get_rank() == 0:
-                    hours = elapsed_seconds / 3600
-                    max_hours = self.config.training.max_duration_hours
-                    logger.info(
-                        f"Training duration reached {hours:.2f} hours "
-                        f"({max_hours:.1f} hour limit); stopping at step {self.step}"
-                    )
-                return False
-
         return True
 
     def _check_loss_std_convergence(self) -> bool:
@@ -1257,9 +1283,14 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         return False
 
     def state_dict(self) -> dict[str, Any]:
-        return {"step": self.step, "ntokens_seen": self.ntokens_seen}
+        state = {"step": self.step, "ntokens_seen": self.ntokens_seen}
+        if self.loss_token_schedule is not None:
+            state["loss_token_schedule"] = self.loss_token_schedule
+        return state
 
     def load_state_dict(self, state_dict: dict[str, Any]):
+        if state_dict.get("loss_token_schedule") != self.loss_token_schedule:
+            raise ValueError("Checkpoint loss-token schedule does not match this run")
         self.step = state_dict["step"]
         self.ntokens_seen = state_dict["ntokens_seen"]
 

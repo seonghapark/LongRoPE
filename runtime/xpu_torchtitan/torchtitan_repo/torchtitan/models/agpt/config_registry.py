@@ -367,6 +367,19 @@ def agpt_20b_yarn() -> Trainer.Config:
     return agpt("20b_yarn", seq_len=32768)
 
 
+def agpt_20b_yarn_chunkedce() -> Trainer.Config:
+    """agpt_20b_yarn with ChunkedLossWrapper(num_chunks=8) (2026-12-13).
+
+    20B 128K at 8 ranks/node on 4 nodes died in step 2 with
+    UR_RESULT_ERROR_OUT_OF_RESOURCES in the cross-entropy backward (vocab
+    256128, unchunked logits). Chunking lm_head + loss along the sequence caps
+    that peak; everything else is identical to agpt_20b_yarn.
+    """
+    cfg = agpt_20b_yarn()
+    cfg.loss = ChunkedLossWrapper.Config(num_chunks=8)
+    return cfg
+
+
 def agpt_80b_from_json() -> Trainer.Config:
     return _config_from_json("80B")
 

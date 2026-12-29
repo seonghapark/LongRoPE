@@ -6,6 +6,7 @@ import json
 import math
 import os
 import random
+import signal
 import subprocess
 import sys
 import time
@@ -85,8 +86,97 @@ def calibration(source, length, output, samples):
                   "samples": rows, "target_length": length})
 
 
+def score_command(source, profile, data, result, stage):
+    return [sys.executable, str(HOME / "score.py"), str(source), str(profile), str(data),
+            str(result), "--tp", "1" if stage[0] == "2b" else "4"]
+
+
+def score_env(root, stage, cache=None):
+    return dict(os.environ, ZE_FLAT_DEVICE_HIERARCHY="FLAT",
+                ZE_AFFINITY_MASK="0" if stage[0] == "2b" else "0,1,2,3",
+                TOKENIZERS_PARALLELISM="false",
+                # Keep a caller-provided cache (parallel runner: one per
+                # concurrent search); otherwise the shared default.
+                VLLM_CACHE_ROOT=cache or os.environ.get(
+                    "VLLM_CACHE_ROOT", str(root / "cache/vllm_search")),
+                HF_HOME=str(root / "cache/huggingface"),
+                HF_DATASETS_CACHE=str(root / "cache/datasets"))
+
+
+def _mtime(path):
+    return path.stat().st_mtime_ns if path.exists() else None
+
+
+def score_parallel(tasks, hosts, deadline, state, state_path, root, stage):
+    """Score one generation's candidates concurrently, one candidate per host.
+
+    Candidates of a generation are independent (parents only change between
+    generations), so this gives the same profiles as the sequential loop.
+    Each score.py runs through mpiexec on its own host of the caller's
+    allocation (same ZE_AFFINITY_MASK/TP as the sequential path). Returns 0
+    when every task has a score.json, 124 when the budget ran out first.
+    """
+    queue = [task for task in tasks if not task["result"].exists()]
+    before = {task["path"]: _mtime(task["path"] / "partial.json") for task in queue}
+    free, running, finished = list(hosts), {}, 0
+    try:
+        while queue or running:
+            remaining = deadline - time.monotonic() - 30
+            while queue and free and remaining >= 120:
+                task, host = queue.pop(0), free.pop(0)
+                lane = hosts.index(host)
+                log = (task["path"] / "score.log").open("a")
+                command = ["mpiexec", "-n", "1", "--ppn", "1", "--hosts", host, "--envall",
+                           "--cpu-bind", "none", *task["command"]]
+                # Under mpiexec the per-job TMPDIR makes vLLM's ZMQ IPC path longer
+                # than the 107-byte socket limit (smoke 9223509): use local /tmp.
+                env = dict(score_env(root, stage, str(root / f"cache/vllm_search_lane{lane}")),
+                           VLLM_RPC_BASE_PATH="/tmp", TMPDIR="/tmp")
+                proc = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                        start_new_session=True)
+                running[proc] = (task, host, log)
+            if not running or remaining < 0:
+                break
+            for proc in list(running):
+                code = proc.poll()
+                if code is None:
+                    continue
+                task, host, log = running.pop(proc)
+                log.close()
+                free.append(host)
+                if code != 0:
+                    raise subprocess.CalledProcessError(code, proc.args)
+                finished += 1
+            time.sleep(5)
+    finally:
+        for proc, (task, host, log) in running.items():
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        for proc, (task, host, log) in running.items():
+            try:
+                proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            log.close()
+    if all(task["result"].exists() for task in tasks):
+        return 0
+    advanced = finished or any(_mtime(path / "partial.json") != mtime for path, mtime in before.items())
+    state["stalled"] = 0 if advanced else state.get("stalled", 0) + 1
+    save(state_path, state)
+    if state["stalled"] >= 3:
+        raise RuntimeError("Three search allocations without document progress")
+    return 124
+
+
 def run(args):
     deadline = time.monotonic() + args.budget_seconds
+    hosts = list(getattr(args, "hosts", None) or [])
     root = args.root.resolve()
     root.relative_to(HOME / "experiments")
     os.environ.update(HF_HOME=str(root / "cache/huggingface"),
@@ -124,25 +214,32 @@ def run(args):
             state["candidates"] = population(template, state["generation"], args.population,
                                              args.seed, state["parents"])
             save(state_path, state)
+        if hosts:
+            tasks = []
+            for candidate in state["candidates"]:
+                if "validation_nll" in candidate:
+                    continue
+                path = directory / f"g{candidate['generation']}_c{candidate['candidate']}"
+                path.mkdir(exist_ok=True)
+                save(path / "profile.json", candidate)
+                result = path / "score.json"
+                tasks.append({"path": path, "result": result, "command": score_command(
+                    source, path / "profile.json", data, result, stage)})
+            rc = score_parallel(tasks, hosts, deadline, state, state_path, root, stage)
+            if rc:
+                return rc
         for candidate in state["candidates"]:
             if "validation_nll" in candidate:
                 continue
-            remaining = deadline - time.monotonic() - 30
-            if remaining < 120:
-                return 124
             path = directory / f"g{candidate['generation']}_c{candidate['candidate']}"
+            result = path / "score.json"
+            remaining = deadline - time.monotonic() - 30
+            if not result.exists() and remaining < 120:
+                return 124
             path.mkdir(exist_ok=True)
             save(path / "profile.json", candidate)
-            result = path / "score.json"
-            command = [sys.executable, str(HOME / "score.py"), str(source),
-                       str(path / "profile.json"), str(data), str(result),
-                       "--tp", "1" if stage[0] == "2b" else "4"]
-            env = dict(os.environ, ZE_FLAT_DEVICE_HIERARCHY="FLAT",
-                       ZE_AFFINITY_MASK="0" if stage[0] == "2b" else "0,1,2,3",
-                       TOKENIZERS_PARALLELISM="false",
-                       VLLM_CACHE_ROOT=str(root / "cache/vllm_search"),
-                       HF_HOME=str(root / "cache/huggingface"),
-                       HF_DATASETS_CACHE=str(root / "cache/datasets"))
+            command = score_command(source, path / "profile.json", data, result, stage)
+            env = score_env(root, stage)
             if not result.exists():
                 partial = path / "partial.json"
                 before = partial.stat().st_mtime_ns if partial.exists() else None
