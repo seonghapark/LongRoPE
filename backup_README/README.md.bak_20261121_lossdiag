@@ -1,0 +1,651 @@
+# aGPT LongRoPE + ProLong-512K: original 2B and 20B to 128k
+
+## Separate PG19 LongRoPE experiment (2026-11-09)
+
+`pg19_post50.py` manages `experiments/pg19_post50` independently of all ProLong
+data, conversion jobs and plans. Per model: shared16k, direct32/64/128k,
+cumulative32/64/128k; 14 stages total, 400 steps each, recovery every10,
+permanent DCP/HF every50, 112 verified exports. Shared/direct start from original
+weights; cumulative starts from the preceding verified400-step LongRoPE export.
+Every stage jointly searches frequency factors and retained prefix using PG19
+validation before training on PG19 train. Default search is population8,
+generations8, four books, seed1234; profiles bind to each actual source model.
+Since 2026-11-20, PG19 stages without seeded checkpoints use **no data seed**,
+matching the completed YaRN+PG19 runs (`post50_20261028`): no `AGPT_DATA_SEED`,
+no `SAMPLING.json`, and PG19 is streamed unshuffled in parquet file order.
+Stages already trained with the shared seed (all completed stages except 2B
+shared16k) keep that seed on resume/export, because the loader rejects a seed
+mismatch. The seed record of `20b_independent_65536`, which had no checkpoint,
+was archived as `SAMPLING.json.superseded_unseeded_*`. The model RNG
+(`--debug.seed 1234`) and the search seed1234 are unchanged. ProLong held-out
+settings are not applied to PG19.
+Training preflight checks PG19's flat `data/train-*.parquet` layout; ProLong
+continues to require per-subset `*/train-*.parquet` shards.
+
+The live capacity training plan uses16 nodes x12 ranks=192, PP1,
+LBS1, accumulation1. The controller also supports6-node plans; TP4/CP4 stages
+then use8 ranks/node so the world size remains divisible by TP x CP.
+
+| Model | Context | TP | CP | Ranks/node | FSDP / GBS |
+|---|---:|---:|---:|---:|---:|
+| 2B | 16384 | 2 | 1 | 12 | 96 |
+| 2B | 32768 | 4 | 1 | 12 | 48 |
+| 2B | 65536 | 4 | 2 | 12 | 24 |
+| 2B | 131072 | 4 | 4 | 12 | 12 |
+| 20B | 16384 | 4 | 1 | 12 | 48 |
+| 20B | 32768 | 4 | 2 | 12 | 24 |
+| 20B | 65536 | 4 | 4 | 12 | 12 |
+| 20B | 131072 | 4 | 4 | 12 | 12 |
+
+GBS and token exposure are recalculated from the actual ranks.
+These are exposures, not unique corpus tokens.
+Search uses capacity1 node because the scorer is single-host TP.
+The live PG19 plan uses30m training allocations, with an internal budget of20m to leave
+time for checkpointing and successor submission.
+Search allocations remain1h. Export allocations use1 node for15 minutes, independently
+of training, via `export_nodes` and `export_walltime` in the plan.
+The existing per-process conversion/verification timeouts remain unchanged.
+The experiment plan controls `training_nodes` and `training_walltime`
+(30m,2h,4h,6h,48h or72h); the internal budget is ten minutes shorter than PBS.
+The approved 2026-11-12 restart preserves the existing 2B16k profile and step30
+model/optimizer/scheduler/train state. The earlier6-node queued job was canceled
+before execution. Returning to16 nodes retains DP96 and GBS96, so the original
+data position is restored too; no dataloader reset is requested.
+Dataloader resharding is unsupported; any later DP change requires an explicit,
+checkpoint-bound reset approval.
+Stage-specific CP rotation can be set via `cp_rotate_overrides` in the plan,
+mapping a stage tag to `allgather` or `alltoall`. The 2026-11-16 `allgather`
+retry also crashed in FSDP reduce-scatter before completing a step.
+The approved 2026-11-17 retry restores `20b_independent_65536` to `alltoall`;
+other stages retain their existing settings.
+`training_node_overrides` similarly overrides the node count by stage tag.
+The controller can calculate training layouts up to32 nodes, but the
+2026-11-18 capacity queue limit is16 nodes per job. The requested32-node,
+2h retry was rejected; the prior plan and HALT state were restored.
+The earlier 2026-11-17 retry used16 nodes x12 ranks=192, TP4/CP4, DP/GBS12. The queued
+12-node replacement was canceled before execution; no completed checkpoint
+existed when these allocations changed.
+No ProLong conversion or YaRN training is submitted by this controller.
+Each search/train/export job reserves a five-minute capacity1-node afterany
+continuation guard before work. If the parent already submitted its normal
+successor, the guard exits without duplicating it. If PBS killed the parent
+before submission, the guard recomputes the next action from accepted profiles,
+saved DCP milestones and verified exports and submits that action. Root/run
+HALT and NaN protections remain authoritative. Training resumes the latest
+complete recovery checkpoint (every10 steps), not an incomplete step; search
+resumes saved candidate/document scores. A hard timeout may replay unsaved work.
+
+```bash
+module load frameworks/2026.1.0
+/lus/flare/projects/datascience/seonghapark/venv/bin/python pg19_post50.py prepare
+# Explicitly approved submission; refuses existing state/HALT:
+/lus/flare/projects/datascience/seonghapark/venv/bin/python pg19_post50.py start
+```
+
+## Unseeded PG19 LongRoPE sweep, 50 steps (2026-11-20)
+
+`experiments/pg19_post50_unseeded` is a fresh 14-stage 2B/20B PG19 sweep. It is
+managed by the same `pg19_post50.py` with `LONGROPE_ROOT` pointing at it.
+`experiments/pg19_post50` and its trained models are kept unchanged.
+
+- Data order: no data seed (no `AGPT_DATA_SEED`, no `SAMPLING.json`). PG19 is
+  streamed unshuffled, as in YaRN+PG19.
+- Training: debug-scaling, 32 nodes x12 ranks=384, 1h allocations (50m
+  internal budget), automatic continuation. No capacity jobs: search and
+  export (1 node, 15m) use debug-scaling (`aux_queue`), and continuation
+  guards use debug (`guard_queue`). Both queues allow one running and one
+  queued job per user, so guards must not share debug-scaling with the next
+  real job.
+- Steps: plan `steps: 50`, `milestones: [50]` (one verified export per stage,
+  14 total), `warmup_steps: 25`. The LR schedule is 25 warmup + 25 linear decay
+  to 0, the same shape as the 400-step 200+200 schedule. Without `warmup_steps`,
+  the config's 200-step warmup would make a 50-step run warmup-only.
+- Token volume per stage: 2B 157,286,400 at every context (GBS 192/96/48/24 for
+  16/32/64/128K). 20B: 78,643,200 at 16/32/64K (GBS 96/48/24) and
+  157,286,400 at 128K (GBS 24). Cumulative totals: 2B 314.57M/471.86M/629.15M;
+  20B 157.29M/235.93M/393.22M.
+- Profiles: the seven searched shared/independent profiles from
+  `experiments/pg19_post50` were copied, because the source weights, PG19
+  calibration and search seed1234 are identical. 20B 128K and all cumulative
+  stages are searched anew.
+
+Plans without `steps`, `milestones`, `warmup_steps` or `training_queue` keep
+the earlier behaviour: 400 steps, milestones 50..400, the config warmup and
+capacity training. `runtime/job_agpt_post.sh` reads `AGPT_STEPS` (default 400)
+and optional `AGPT_WARMUP_STEPS`.
+
+## 10 nodes per training (2026-11-20, current)
+
+The current roots are `experiments/pg19_longrope_seeded` (main) and
+`experiments/pg19_yarn_seeded`. The aborted 4-node roots, which had no
+checkpoints, were renamed `*_seeded400_aborted_4node`.
+
+- Each training uses 10 nodes: 120 ranks, or 80 ranks (8 per node) when
+  TP x CP = 16.
+- Steps per stage give exactly the requested token volumes (plan
+  `stage_steps`):
+
+  | Stages | GBS | Steps |
+  |---|---|---|
+  | 2B 16K / 32K / 64K | 60 / 30 / 15 | 160 |
+  | 2B 128K | 5 | 240 |
+  | 20B 16K / 32K | 30 / 15 | 160 |
+  | 20B 64K and 128K | 5 | 240 |
+
+- Each stage has 8 milestones at equal fractions (`milestone_count`:
+  20..160 or 30..240).
+- LR warmup is half the steps (`warmup_fraction` 0.5), then linear decay.
+- Since 2026-11-21 02:06 UTC every remaining training uses a 16-node slot
+  (`training_nodes` 16) and jobs are 68 nodes (4 slots x 16 + 4 spare) for
+  both phases (`job_nodes` = `cumulative_job_nodes` = 68). History: 154 nodes
+  (15 x 10-node slots) waited 1.5 h+ in debug-scaling; 64 nodes (6 x 10) ran
+  fresh 20B at 319-436 s/step and never reached a checkpoint.
+  `submit_job` picks the size for every successor and records it in
+  `submissions.jsonl`.
+- 16 x 12 = 192 ranks divide by every TP x CP (<= 16), so all stages run
+  12 ranks/node at their default CP (`cp_overrides` removed). Every stage not
+  yet trained runs 104 steps (exact token target is 100 steps; 104 keeps 8
+  equal milestones every 13 steps, +4% tokens), warmup 52. Finished and
+  part-trained stages keep their 160-step settings.
+- 20B checkpoints every 5 steps (plan `checkpoint_interval` {"20b": 5} ->
+  AGPT_CKPT_INTERVAL; fresh 20B starts were slow but resumed ones fast, so an
+  early checkpoint lets the next job resume). `torchtitan/components/
+  checkpoint.py` `_should_save` (both copies: runtime/xpu_torchtitan and
+  xpu_launcher/xpu_torchtitan) now also saves every `keep_every_n_steps`
+  milestone, which need not be a multiple of the interval.
+- Plan `exclude_hosts` ["x4615c2s6b0n0"]: the scheduler drops these nodes from
+  every slot and the spare pool. That node's GPU tiles 0-3 produced the NaN
+  in longrope 20b_independent_32768 (job 9110261, step 2) while the same
+  config and seed ran clean elsewhere.
+- 20B communicator setup timeout 1800 s (plan `init_timeout_seconds`
+  {"20b": 1800} -> AGPT_INIT_TIMEOUT -> `--comm.init_timeout_seconds`; the
+  torchtitan default is 300 s). In job 9110895, longrope 20b_independent_32768
+  (16 x 12, TP4/CP2) failed in step 1: the TP-rank-1 ranks (local ranks 1, 5,
+  9) entered the FSDP all_gather first and waited >300 s for the lazily created
+  communicator (`DistStoreError ... keys: /default_pg/0//734//xpu//0`) while
+  slower ranks were still computing (fresh 20B steps take minutes). Both
+  launchers (runtime/ and xpu_launcher/ job_agpt_post.sh) accept AGPT_INIT_TIMEOUT.
+  After step 1 torchtitan lowers process-group timeouts to
+  `train_timeout_seconds` (100 s), which this does not change.
+- Trainings start in batches of `TRAIN_BATCH` (2) at least
+  `TRAIN_STAGGER_SECONDS` (60 s) apart, so the slots do not all hit rendezvous
+  and the checkpoint read at once (15 simultaneous starts on 2026-11-20 hit
+  `DistStoreError` 300 s timeouts). Free slots held for waiting trainings are
+  not given to searches/exports.
+- Why 12 ranks/node: on 10-node slots, TP4/CP4 (TP x CP = 16) forced
+  8 ranks/node (80 ranks), and every such launch failed in checkpoint load
+  with `DistStoreError: wait timeout after 300000ms` (8/8, 2026-11-20/21).
+  10 x 12 with CP 2 passed rendezvous (2B 131K loaded in 39.5 s) but ran out
+  of GPU memory at step 1 (64K tokens/GPU), so CP 2 is not used for 131K.
+  `pg19_post50.layout_env()` passes the planned AGPT_TP/AGPT_CP/AGPT_PPN (and
+  AGPT_CKPT_INTERVAL) to both launchers, overriding their hard-coded values.
+  Plan `cp_overrides` (still supported) can set a per-stage CP.
+- `debug-scaling` allows one queued and one running job per user, and the
+  `qalter` hook rejects resizing a queued job: to change size, delete the
+  queued job and resubmit with `submit_job`.
+- `runtime/post50.py` supports per-stage `total_steps/milestones/model`.
+- The YaRN launcher now honors `AGPT_PPN`, `AGPT_STEPS` and
+  `AGPT_WARMUP_STEPS`, and `xpu_launcher/run_train.sh` honors
+  `NPROC_PER_NODE`.
+
+## Seeded LongRoPE + YaRN parallel sweep, 64 nodes (2026-11-20)
+
+The shared PG19 data seed is restored (`runtime/post50.py` -> `stage_seed`,
+seed 811700880 from `experiments/SHARED_DATA_SEED.json`). Fresh stages record
+it in `SAMPLING.json`; legacy unseeded checkpoints keep their order. LongRoPE
+and YaRN use the same seed for the same model and context length.
+The unseeded parallel run (`pg19_post50_parallel400`) was stopped, and its
+checkpoints (~2.5 TB) and exports (~193 GB) were deleted.
+
+`pg19_parallel.py` now drives two experiments from one job:
+`experiments/pg19_longrope_seeded400` (main root: plan, chain, LongRoPE stages)
+and its companion `experiments/pg19_yarn_seeded400` (YaRN stages, launched
+with a per-job copy of `xpu_launcher/job_agpt_post.sh`, YaRN `parameters()`
+and YaRN `export()`). Each root has 14 stages x 400 steps x 8 milestones.
+Jobs use debug-scaling, 64 nodes (16 slots x 4 nodes), 1h.
+In the first phase 15 trainings run together (7 LongRoPE with reused
+profiles, 8 YaRN) while the LongRoPE 20B 128K search uses a spare node.
+A training whose output stops for 15 min is stopped. It is halted if it made
+no progress; this is aimed at the known LongRoPE 20B 64K reduce-scatter hang.
+`xpu_launcher/job_agpt_post.sh` got the same optional `AGPT_JOB_TAG` suffix
+for log/cache folders.
+Stopping a training reaches its ranks:
+- `timeout` runs in its own process group, so both launchers trap TERM and
+  forward it to the training.
+- The runner signals every process group in the task's session.
+- A slot's hosts stay busy until those processes are gone (TERM, then KILL
+  after 90 s).
+- One slot is reserved only for a training that could start now, so
+  cumulative stages never hold back the exports that unblock them.
+- YaRN uses the poison-safe `checkpoints()`; it is also fixed in
+  `xpu_launcher/post50.py`.
+
+## Parallel PG19 LongRoPE runner, 4 nodes per model (2026-11-20)
+
+`pg19_parallel.py` (PBS script `job_pg19_parallel.sh`) runs
+`experiments/pg19_post50_parallel400`: all 14 stages, 400 steps, milestones
+50..400 (112 exports), unseeded PG19, config LR schedule (200 warmup + 200
+decay). Token volumes per stage are the same as in the 50-step table above:
+GBS 24/12/6/3 for 2B and 12/6/3/3 for 20B at 16/32/64/128K.
+The 32-node, 50-step root `pg19_post50_unseeded` was stopped and its models
+and checkpoints deleted.
+
+- One debug-scaling job at a time: 32 nodes, 1h. It runs 8 slots x 4 nodes
+  (48 ranks per training). Each training gets its own `PBS_NODEFILE`,
+  `AGPT_JOB_TAG` (separate log and compile-cache folders) and `MASTER_PORT`.
+- Searches and exports run on one spare node each (`mpiexec --hosts`, with a
+  time limit). One whole slot is kept free while a training could still
+  become ready. The newest checkpoint of a live training is not exported.
+- Stage progress comes from disk. A failure writes `runs/<tag>/HALT` and stops
+  only that stage and its dependents. Nonzero exits that saved a new
+  checkpoint, NaN retries and deadline stops resume in the next job.
+  Exports get 3 attempts.
+- Chain: the job submits its successor 7 min before walltime, then stops any
+  overrunning task. A 5-min guard on `debug` resubmits if PBS killed the job
+  and gives the successor a guard if it has none. A rejected guard qsub never
+  aborts a job; it is retried every pass.
+  Two consecutive controller crashes write the root HALT.
+- `core.checkpoints()` ignores the launcher's `poisoned/` NaN quarantine.
+- 20B independent 64K hung in the first FSDP reduce-scatter on 4 nodes too
+  (2026-11-20, job 9108604). It was stopped and is HALTed; it needs separate
+  debugging.
+
+```bash
+export LONGROPE_ROOT=$PWD/experiments/pg19_post50_parallel400 PYTHONPATH=$PWD/runtime
+/lus/flare/projects/datascience/seonghapark/llm_evaluation/.venv-post2b/bin/python pg19_parallel.py status
+```
+
+## Approved scope and current status
+
+### ProLong conversion: capacity parallel execution
+
+`job_convert_data.sh` requests capacity6 nodes for6 hours.
+One MPI rank per node runs a coordinator
+and5 record-decoding/token-count workers. The coordinator alone writes parquet,
+updates atomic record checkpoints, and performs global held-out deduplication.
+Results are consumed in source order with at most10 records in flight; existing
+serial checkpoints and corpus partitioning remain compatible.
+
+At startup the MPI workers collectively report their hosts; conversion refuses
+to proceed unless coordinator and workers occupy6 distinct nodes. Before
+writing corpus output,5 actual source records must match serial decoding
+exactly, including text, token counts, coordinates and empty-document counters.
+`data/PARALLEL_VALIDATED.json` records that check. Worker errors propagate and
+HALT the chain rather than skipping records. All committed files retain SHA256
+verification; resume lookup is now linear rather than quadratic in file count.
+
+The conversion slice is5h40m with a5h50m process limit. A capacity6-node,
+6-hour afterany successor is reserved before work. The original source,
+tokenizers, train/held-out policy and already committed output are preserved.
+No GPU training is started by conversion.
+
+Malformed document boundaries are checked for the entire packed record before
+decoding any document. A gap, overlap, invalid range or incomplete coverage
+excludes that whole record, not just its failing document; no partial training
+or held-out rows are emitted. `[EXCLUDE_BOUNDARY]` logs and per-subset
+`excluded_boundary_records` retain record/document coordinates, reason and source
+token count. Processed `records` includes audited exclusions; document/token
+counts include only accepted text. Serial/MPI conversion use the same validation,
+and atomic resume preserves exclusions without duplication. Other errors,
+including invalid token IDs and worker failures, still stop conversion.
+Legacy strict-boundary checkpoints may migrate to this policy because no
+malformed record could previously be committed. Unknown policy changes are refused.
+
+The read-only scan found39 malformed records (28 dolmawiki,11 openwebmath).
+For all39, summing declared document lengths exceeds the524288-token record by
+65536 tokens. Simply shifting the overlapping suffix therefore cannot provide
+verified lossless recovery; the converter does not guess replacement boundaries.
+
+- Start independently from the original **2B** and **20B** weights, not YaRN-trained weights.
+- Target **131072 tokens only**. No 16k/32k/64k training stages or cumulative chain.
+- Use **princeton-nlp/prolong-data-512K** for continued pretraining.
+- Jointly search per-frequency LongRoPE factors and the number of initial tokens
+  retaining original RoPE. This is LongRoPE, **not LongRoPE2**.
+- Full ProLong download/conversion is now approved. **No LongRoPE GPU jobs submitted.**
+
+This folder was relocated to `../LongRoPE` from `../xpu_launcher/longRoPE`.
+Use `.venv-data/bin/python` directly; activation scripts in the moved virtual
+environment still contain the original path.
+CPU-only preparation is submitted using `qsub job_prepare_data.sh` (capacity,
+one node, up to 72 hours); it never submits training and writes
+`experiments/prolong128k/data/PREPARED.json` only after complete validation.
+Its log reports download, conversion and verification phases. Do not submit a
+second copy or overwrite a failed conversion's `.pending` directory.
+
+Download-only continuation was approved on 2026-11-07 after the first debug
+allocation timed out. `qsub job_download_data.sh` uses debug, one node, serial
+one-hour allocations. It reuses Hugging Face's local downloaded/partial files,
+reserves an afterany successor before downloading, and ends each download
+slice after 50 minutes. Full receipt and all MDS file sizes are verified before
+writing `data/DOWNLOAD_DONE.json` and cancelling the successor.
+Downloader errors or three allocations without byte growth write
+`data/DOWNLOAD_HALT` and stop the chain. This command does **not** convert data
+or submit training. Do not start another chain while a job/successor is active.
+
+To convert an already completed download without downloading again, submit
+`qsub -q debug -l select=1 -l walltime=01:00:00 -v PROLONG_SKIP_DOWNLOAD=1 job_prepare_data.sh`.
+It validates the pinned source receipt and every shard size, then converts and
+validates train/held-out outputs. Conversion is not resumable: if the one-hour
+allocation expires, preserve and inspect `.pending` before deciding how to
+restart. No automatic continuation or training submission is enabled.
+
+Resumable conversion was added on 2026-11-08. Use `qsub job_convert_data.sh`
+for debug one-node serial allocations, not the legacy command above.
+`prepare_data.py --resume --budget-seconds 2400` checkpoints completed record
+positions, counts, checksummed parquet lists, input identities and held-out
+deduplication state (reconstructed from committed held-out files). Checkpoints
+flush at complete record boundaries every 32 records or about two minutes.
+After interruption, only uncommitted output files are discarded and replayed.
+Input/policy changes or corrupted committed files refuse resume. Legacy partial
+outputs without `CONVERSION_STATE.json` must be archived, not treated as
+complete. Identical target tokenizer assets share token counting work.
+The chain reserves an afterany successor before conversion, verifies the final
+corpus for both models, cancels the successor and writes `data/PREPARED.json`.
+Errors or three allocations without committed-record growth halt the chain.
+No training job is submitted. Until `PREPARED.json` exists, conversion remains
+in progress rather than successfully completed.
+
+On 2026-11-09, fineweb-edu record 2/document 283 was verified to contain a
+single special token and no decoded text. Conversion now excludes only
+special-token-only empty documents, logs their subset/record/document positions,
+and checkpoints `excluded_special_only_documents` per subset. Original document
+indices remain unchanged. Other empty texts, invalid IDs and broken boundaries
+still fail explicitly. Legacy strict-empty checkpoints are migrated to this
+recorded policy after verifying their original input binding: those checkpoints
+could not previously commit a record containing an empty document.
+
+The next failure (fineweb-edu record 49/document 169) contained two source
+tokens, only one of them special, but decoded to zero characters. The shared
+`handle_empty_document` function now audits and excludes all decoded-empty
+or whitespace-only documents. Per-subset `excluded_empty_documents` records
+`special_only`, `whitespace_only` and `empty_decoded` counts; logs include source
+coordinates and token/character counts without corpus text. Legacy exclusion
+counts migrate without losing committed data. Invalid boundaries/IDs and
+nonempty documents producing zero aGPT tokens still fail explicitly.
+
+Conversion allocations explicitly unlock `preparation.lock` on every exit.
+Successors retry lock acquisition for up to five minutes to tolerate allocation
+handover/shared-filesystem lock visibility delays, rather than immediately
+failing with `BlockingIOError`. A still-busy lock then stops with a recorded
+error; it is never deleted or bypassed.
+
+The requested training configuration is 32 nodes, TP4/CP4/FSDP24, GBS24,
+400 steps per model (1,258,291,200 token exposures each). It is **not active**:
+on 2026-11-06, PBS reported `capacity.resources_max.nodect = 16`, so capacity
+cannot accept this 32-node request. The existing four-node execution defaults
+below remain unchanged; do not start training until queue/node choices are
+resolved and the full data is verified.
+
+All new code, docs, dependencies, datasets, caches, profiles and results remain
+under this directory. Original weights, the existing training environment and
+evaluation harness are read-only inputs. Live YaRN training and evaluation
+are not changed. The previous unsubmitted `experiments/post50/` is preserved,
+but is incompatible with the new controller; do not start it.
+[LEGACY_POST50.md](LEGACY_POST50.md) preserves its historical description.
+
+The new root is [experiments/prolong128k](experiments/prolong128k).
+Its `plan.json` describes two serial stages, 400 steps each, recovery DCP
+every 10 steps, permanent DCP and verified HF exports at steps 50, 100, ...,
+400: **16 exports**. These are execution defaults, not completed training.
+There are no accepted searched profiles, trained LongRoPE checkpoints or
+measured LongRoPE PPL/accuracy results yet.
+
+## Retained-prefix optimization
+
+For dimension pair `i`, the non-retained positions use
+`inverse_frequency[i] = 1 / (factor[i] * theta ** (2*i/head_dim))`.
+Original theta is preserved: 50000 for 2B, 500000 for 20B; both have
+head dimension 128 and 64 factors. The extension ratio is 131072/8192 = 16.
+The non-retained amplitude is `sqrt(1 + log(16)/log(8192))`.
+
+For absolute document positions `p < retained_tokens`, **both frequency and
+amplitude revert to original RoPE**: no interpolation and unit amplitude.
+Positions are not shifted, and the rule is independent of CP partition and
+prefill chunk boundaries. `0, 1, 4, 16, 64, 256` are searched jointly with
+the frequency factors; zero is a valid control and may win. No nonzero
+prefix length is falsely reported as optimized before search completes.
+Default population 8 includes all six prefix choices; default generations 8,
+seed 1234, two elites, monotone factors bounded between 1 and 16.
+This is a bounded engineering search, not a claim to reproduce the paper's
+full search budget, short-factor readjustment or 2M-token progressive recipe.
+Short factors remain all ones.
+
+Search calibration remains **PG19 validation**, four sufficiently long books,
+separate from ProLong training and fixed ProLong held-out evaluation. Original
+validation text is re-tokenized using each source model's tokenizer.
+Each sample scores `target_length-2` tokens with one BOS/EOS likelihood-prefix
+token and one reserved generation slot. Candidate document NLL is resumable;
+calibration hashes, source fingerprint and search settings bind every profile.
+Source fingerprints use weight file metadata, not full tensor-byte hashes.
+
+### Runtime compatibility is mandatory
+
+Stock HF/vLLM LongRoPE **does not implement retained tokens**. Merely adding
+`retained_tokens` to standard `rope_scaling` would silently give wrong results.
+This implementation uses:
+
+- `runtime/.../models/common/longrope.py`: training caches, including the prefix.
+- `runtime/modeling_longrope.py`: exported custom HF model, loaded with
+  `AutoModelForCausalLM.from_pretrained(path, trust_remote_code=True)`.
+- `runtime/longrope_vllm.py`: explicit
+  `worker_cls=longrope_vllm.RetainedXPUWorker`, including spawned TP workers.
+  The worker installs the retained-prefix cache implementation before model load.
+- `runtime/longrope_profile.py`: writes retained-token metadata, custom HF code
+  and `auto_map` into each isolated candidate view/export.
+- `verify.py`: checks actual training caches against the custom HF implementation.
+
+**Do not load these models with plain `LlamaForCausalLM` or a default vLLM
+worker.** A stock loader can ignore the custom prefix metadata. Always use
+the supplied runtime. No global Transformers/vLLM package is modified.
+The custom HF model fixes the factor branch to the exported target cap to
+avoid changing cached-key basis during generation. vLLM chooses short factors
+for serving caps <=8192 and long factors above that threshold; record this
+distinction in short-context comparisons.
+
+## ProLong data and tokenizer safety
+
+The upstream corpus has approximately 31B **Llama-3** tokens, not aGPT IDs.
+It is MDS, not an HF `load_dataset` text repository. Even if source IDs fit
+inside aGPT's vocabulary, passing them directly would train on wrong tokens.
+
+`download_data.py` pins dataset revision
+`0bb2becdbb958cf29804da01ae615eb838170aa4`. `--metadata-only` fetches README
+and 12 indices only; without that flag it downloads the full, large corpus.
+The metadata-only snapshot is explicitly rejected by conversion.
+
+`prepare_data.py` uses `streaming.LocalDataset` and every `indices` pair
+`[start, exclusive_end)` to decode separate documents with an explicitly
+supplied local **Llama-3 tokenizer** (128256 vocabulary, BOS 128000).
+Source special tokens are stripped, empty documents and invalid/gapped/
+overlapping boundaries fail explicitly. Text is stored as checksummed parquet
+and token counts are measured with each aGPT tokenizer. Training then encodes
+that text with the normal aGPT tokenizer, adding its own BOS/EOS.
+The recorded corpus counts exclude those added boundary tokens.
+
+Before writing training parquet, conversion reserves a fixed approximately
+1% of documents: SHA256 of the decoded UTF-8 text, interpreted as an integer,
+modulo 100 equals zero. All copies of identical decoded text receive the same
+assignment across all 12 subsets. Held-out copies are deduplicated, written
+under `heldout/`, and **never** included in training streams or training token
+counts. This is not near-duplicate detection or an official ProLong test split.
+`manifest.json` records the policy, train/held-out counts and file checksums.
+Old conversions lacking this policy must be regenerated, not relabeled.
+
+All 12 subsets are required. The loader concatenates their training parquet
+and applies a **global document permutation without replacement**. New stages
+reuse one random 32-bit seed generated once under a file lock and persisted in
+`experiments/SHARED_DATA_SEED.json`. It is shared across LongRoPE/YaRN,
+2B/20B, all contexts/stages, and ProLong/PG19.
+The controller records the timestamp, stage and seed in the stage run's
+`SAMPLING.json` before training, and forwards the same `AGPT_DATA_SEED` to
+all ranks. Hourly continuation and failure retries reuse this record rather
+than generating another seed. Existing legacy ProLong seed records are preserved;
+ProLong checkpoints without their seed record are rejected. Existing PG19
+checkpoints without a seed record keep the original unseeded ordering.
+Data shuffle uses this shared random seed independently of the training RNG.
+Both LongRoPE and YaRN training launchers explicitly pass `--debug.seed 1234`
+on every new process/continuation, for all models, datasets and stages.
+This fixes RNG initialization, not bitwise determinism or uninterrupted RNG
+state continuity across restarts. LongRoPE search keeps its separate seed1234.
+New seeded PG19 runs use disk-backed map-style datasets rather than buffered
+streaming shuffle so checkpoint resume restores exactly the same document order.
+Arrow data and permutation indices are disk-backed, not a full text corpus
+loaded into RAM. Every converted training row appears once per corpus epoch;
+there is no weighted interleaver that re-loops smaller sources early.
+Domain proportions follow the document counts, not equal domain weights.
+After data-parallel partitioning, each rank reshuffles its partition at epoch
+boundaries using seed `initial_seed + epoch`. Checkpoint resume restores
+the epoch, read position and token buffers, including the same shuffle, and
+verifies that the saved seed matches the stage's persisted seed.
+Duplicate training rows already present upstream remain distinct rows; the
+no-replacement guarantee is per row, not near-duplicate content.
+New stages use the same initial permutation for the same dataset. Different
+context lengths, batch sizes and parallel partitions can still consume different
+token batches; a common seed does not guarantee identical per-rank batches.
+It retains the existing training packer/causal attention:
+positions reset at document boundaries, but this is **not a reproduction of
+ProLong's block-diagonal cross-document attention recipe**.
+No PG19 fallback exists. `--max-records N` is smoke-only and its output is
+rejected for training. Incomplete `.pending` conversions are not accepted.
+Pre-submit validation checks tokenizer identity and every converted file hash.
+
+The full source corpus and converted training corpus have **not** been
+downloaded/prepared automatically. Large data preparation is an explicit step.
+The MDS utility dependency is isolated in `.venv-data`; it is not installed
+into the active training/evaluation environments.
+MosaicML requires Transformers <5, so this data-only environment must **not**
+be used for vLLM or training; those continue to use their existing environments.
+
+## Commands: preparation, then review before GPU submission
+
+Run from this directory after `module load frameworks/2026.1.0`.
+The new experiment has already been prepared with:
+
+```bash
+/lus/flare/projects/datascience/seonghapark/venv/bin/python prepare.py --prepare-128k
+```
+
+Do not rerun it over the existing root. It never resets an experiment.
+
+Data steps (CPU/network/disk only, potentially large):
+
+```bash
+# Inspect metadata first; remove --metadata-only only when ready for the full download.
+.venv-data/bin/python download_data.py --metadata-only
+.venv-data/bin/python download_data.py
+
+# The real-data smoke check prepares this verified public Llama-3 tokenizer.
+.venv-data/bin/python prepare_data.py \
+  --source experiments/prolong128k/data/source \
+  --source-tokenizer validation/mds_sample/tokenizer \
+  --output experiments/prolong128k/data/prolong
+```
+
+`download_data.py` stores a revision receipt. A local source without that
+receipt is not accepted. The upstream ProLong model's public tokenizer can be
+used if verified as the same Llama-3 tokenizer; do not download model weights
+just to obtain a tokenizer. Do not silently substitute another tokenizer if
+access to the source tokenizer is unavailable.
+
+Search is `debug`, one node/one hour, TP=1 for 2B or TP=4 for 20B.
+Training/export is `debug-scaling`, four nodes/one hour, TP=4, CP=4,
+FSDP=3 (48 ranks). Local batch and accumulation follow the existing launcher.
+20B compile is disabled. The existing NaN watchdog, quarantine and HALT
+policy remain; no unlimited retry is enabled. XPU memory/convergence
+are not established by CPU tests.
+
+**STOP for user approval before executing the following GPU-submit command:**
+
+```bash
+export LONGROPE_ROOT="$PWD/experiments/prolong128k"
+export PYTHONPATH="$PWD/runtime"
+/lus/flare/projects/datascience/seonghapark/venv/bin/python runtime/post50.py start
+```
+
+It validates full data and then submits a serial search -> train -> milestone
+export chain, 2B followed by 20B. It refuses incompatible old plans and
+unsearched profiles. Search profiles and training resume data must not be
+overwritten; inspect `state.json`, `submissions.jsonl`, `HALT` and search logs.
+
+## Subsequent YaRN ProLong sweep (not submitted)
+
+`yarn_post50.py prepare` prepares the isolated
+`experiments/yarn_prolong_post50` root. It reuses the existing YaRN controller,
+launcher, export verification and NaN safeguards, with an explicit ProLong
+dataset override; default/live PG19 runs are unchanged.
+Both original models receive the full shared-16k, independent-32/64/128k,
+cumulative-32/64/128k sweep: **14 stages, 400 steps/stage, 112 HF exports**.
+Cumulative stages inherit this sweep's preceding YaRN weights, not LongRoPE
+weights. Training uses the same fixed held-out exclusion and non-replacement
+shuffle and shared persisted data seed as LongRoPE.
+Existing batch/TP/CP settings are preserved (including
+the 20B 128k token-budget difference documented for the PG19 experiment).
+
+No automatic connection submits this sweep after LongRoPE. A human must
+approve GPU submission after LongRoPE's root `DONE` and all 16 verified
+exports exist, and after the full split corpus passes checksums/tokenizer
+validation:
+
+```bash
+# Preparation only; already performed, do not overwrite the prepared root.
+/lus/flare/projects/datascience/seonghapark/venv/bin/python yarn_post50.py prepare
+
+# Only after approval; this command SUBMITS a GPU job.
+/lus/flare/projects/datascience/seonghapark/venv/bin/python \
+  yarn_post50.py start --approve-gpu
+```
+
+Jobs use debug-scaling, 4 nodes, 1 hour, with the original serial
+train/export continuation. Current PG19 models/results and LongRoPE profiles
+are not overwritten. Source data is shared read-only via a symlink.
+The YaRN controller copies the training shell into per-job logs before
+execution, so edits to the shared launcher cannot change a running shell's
+later commands.
+
+## Evaluation and validation
+
+After all 16 exports are verified, `evaluation/prepare.py EXPERIMENT_ROOT`
+prepares 54 plans / 1746 shards, **without submission**:
+original baseline + eight milestones per size, standard 8 tasks,
+LongBench 4, RULER 13, MMLU 57 subjects/5-shot, fixed ProLong held-out
+token PPL at 4k/8k/16k/32k/64k/128k. Each baseline is unchanged.
+Token PPL is `exp(total_NLL / total_target_tokens)`, never the average
+of document perplexities. The task is `prolong_ppl` (108 PPL shards).
+YaRN uses the same held-out partition through the shared corpus preparer;
+each tokenizer's counts and the manifest checksum are recorded. Short
+documents do not exercise a full 128k context; corpus statistics include
+the number of documents at least 128k tokens long. Evaluation also requires approval.
+
+Validation commands:
+
+```bash
+export PYTHONPATH="$PWD/runtime:$PWD/runtime/xpu_torchtitan/torchtitan_repo"
+/lus/flare/projects/datascience/seonghapark/venv/bin/python \
+  -m unittest test_longrope test_retained_prolong
+/lus/flare/projects/datascience/seonghapark/llm_evaluation/.venv-post2b/bin/python \
+  -m unittest test_vllm_longrope
+```
+
+Reports are under `validation/`. Synthetic profiles, tiny random HF weights
+and MDS fixtures in CPU tests are **not measured aGPT results**.
+Real GPU search, distributed training and inference remain unexecuted.
+`validation/STATUS.json` records 18 training/export/data tests, two actual-vLLM
+CPU tests, both launcher dry runs and the successful real-record check.
+`validate_data_sample.py` is an additional CPU-only real-data smoke check:
+it reads one record from the first upstream book MDS shard using a public
+ProLong/Llama-3 tokenizer and records counts, not raw book text, under
+`validation/mds_sample/RESULT.json`. This is not a full training conversion.
+CPU-only launcher dry runs use `NPROC_PER_NODE=12`, 48 simulated ranks and
+a stand-in corpus token count. They exercise argument forwarding, not XPU
+memory or distributed execution.
+
+## Sources
+
+- [LongRoPE paper (ICML 2024)](https://arxiv.org/abs/2402.13753)
+- [Official retained-token implementation, pinned](https://github.com/microsoft/LongRoPE/blob/3bf9249acd651fab055903e43aa5bb4f6514c4c7/rope/longrope.py)
+- [ProLong-512K dataset](https://huggingface.co/datasets/princeton-nlp/prolong-data-512K)
+- [ProLong document indices / training loader, pinned](https://github.com/princeton-nlp/ProLong/blob/499fa2994fa727b4c8b53b706ccd5c23f77d7f89/training/dataset.py)
+- [ProLong paper](https://arxiv.org/abs/2410.02660)
+
+Algorithms were implemented locally; Microsoft code was inspected, not copied
+into this workflow. The existing TorchTitan snapshot retains its license.

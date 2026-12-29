@@ -1,0 +1,259 @@
+# aGPT long-context training: YaRN and LongRoPE, 2B/20B to 128K
+
+Continued pretraining of the original aGPT 2B and 20B models on Aurora (XPU, PBS)
+with two RoPE extensions: **YaRN** and **LongRoPE**. LongRoPE here means
+per-frequency factors plus a retained original-RoPE prefix; it is not LongRoPE2.
+Training runs on PG19 first, then on ProLong.
+
+- YaRN trainer: `../xpu_launcher/xpu_torchtitan/` (forked torchtitan).
+- LongRoPE trainer: `runtime/xpu_torchtitan/`. Every trainer fix must go into both copies.
+- Backups follow `<file>.bak_YYYYMMDD_<reason>`.
+- The full history up to 2026-12-16 is in `README.md.bak_20261216_condense`:
+  per-experiment details, trace formats and conversion incidents.
+
+## Current status (2026-12-16)
+
+The live chain is `experiments/pg19_capacity_4x16_400_20261213`. It runs PG19 at
+400 steps per stage, for both methods and both sizes, in 8 groups. Each group runs
+one stage for YaRN (slot 2g) and LongRoPE (slot 2g+1). When all 8 groups finish
+cleanly, the chain hands off to ProLong (`prolong_capacity_4x16_20261125`).
+
+| Group | Stage | State |
+|---|---|---|
+| g0 | 2B 16K shared, then 2B 32K cumulative | 16K done. 32K leg 9208487 stopped at 4 h (see fix 3); both slots are marked failed and need repair |
+| g1 | 2B 32K independent | Done 2026-12-14; released g5 |
+| g2 | 2B 64K independent | Resumes from YaRN step 320 / LongRoPE step 315; job 9208488 held |
+| g3 | 2B 128K independent | Resumes from step 180 / 180; job 9208489 held |
+| g4 | 20B 16K shared (only 2B shared slots run a cumulative second stage) | Not started |
+| g5 | 20B 32K independent | Job 9208490 (16 nodes) held |
+| g6, g7 | 20B 64K, 20B 128K independent | Not released |
+
+The 20B YaRN 128K stability test is also held: job 9208527,
+`experiments/pg19_20b128k_stability_20261214`, 15 h.
+
+Next steps:
+
+1. Pack the g0/g2/g3 resumes and 20B groups g4-g7 into one 256-node `prod` job
+   (see "Packed prod jobs"). A 256-node prod job routes to queue `small`, so its
+   walltime is at most 12 h. Use `prod` for any work that is not chained to earlier jobs.
+   - Proposed layout: 2B 6 x 4, 128K 2 x 64, 64K 2 x 32, 32K 2 x 16 (248 nodes).
+     The 16K slots (2 x 16) backfill as 2B slots finish.
+   - A 32-node 32K would not fit the second leg (288 > 256), which is why 32K
+     uses 16 nodes.
+   - Confirm the layout from pre-test 9218468, then add `stage_nodes`/`packed` to
+     the live plan, submit, and cancel the held capacity jobs.
+2. g0 resumes inside that packed job (decision 2026-12-16). The YaRN 2B 32K
+   cumulative run has a complete DCP at step 375 and the LongRoPE run at step 321.
+   Their `result.json` files were reset from `failed` (caused only by the 4 h stop)
+   to `resume_pending`; backups are `result.json.bak_20261216_g0repair`.
+3. For the ProLong stage, switch the training data to
+   `/flare/AuroraGPT/sww/Prolong_Datasets/text`, mixing 64K:512K at 50:50 by tokens.
+   This is designed but not implemented. It needs loader changes, a document-level
+   1% held-out split, a new PPL corpus and a cache rebuild.
+4. Prepare PPL evaluation. It needs DCP->HF export of the milestones, the held-out
+   ProLong PPL corpus (`../llm_evaluation/job_prolong_ppl_corpus.sh`), and eval
+   script updates for the new roots and for 20B.
+
+## How the capacity chain runs (`prolong_wave.py`)
+
+- **Preparing a root:**
+  - Run `prolong_wave.py ROOT prepare --capacity --dataset PG19`.
+  - Set `milestone_count: 8` in each method's `plan.json`. This keeps a permanent
+    DCP at steps 50..400, plus a rolling DCP every 5 steps (keep 3).
+  - In the root plan, set 8x2 `groups` and `on_success` (ProLong experiment and `cache_job`).
+  - The fixed schedule is 400 optimizer steps of 4,194,304 input-token positions,
+    at 8 ranks/node with gradient accumulation.
+  - The launcher refuses existing runs, so a failed root cannot be resubmitted.
+    Prepare a fresh root instead.
+- **Submitting:**
+  - `qsub job_prolong_wave.sh` with `PROLONG_WAVE_ROOT=ROOT PROLONG_WAVE_GROUP=g`,
+    groups 0-3 first.
+  - Each group that finishes clean releases group g+4.
+  - When all 8 are clean, `handoff()` submits ProLong and records it in `handoff.json`.
+- **Plan fields:**
+  - `slot_nodes` is `{"2b": 4, "20b": 8}`, so a 20B group is a 16-node job.
+  - `walltime` is `11:00:00`, and `submit_successor` uses it.
+  - The leg deadline is the job's stime + walltime - 300 s (`allocation_seconds()`).
+- **End of a leg:**
+  - At the deadline, `timeout` stops the trainer. Exit code 124 gives status
+    `deadline`, which can resume.
+  - A successor with the same topology loads the latest DCP. Its qsub is retried 8 times, 15 s apart.
+  - Progress after the last interval-5 DCP is lost.
+  - The slot fails permanently if a leg saves no new DCP, a step is nonfinite, or the trainer crashes.
+  - A LongRoPE search that runs out of budget resumes in the next leg.
+  - A cumulative stage starts only if at least 1200 s remain.
+- **Where to look:**
+  - Group level: `logs/group{g}-*.pbs.log`, `summary-group{g}[-JOB].json` (pending
+    and failed slots, successor) and `submissions-*.tsv`.
+  - Per run: `train-<jobid>.log` (resumed legs) or `train.log`, and `result.json`.
+- **Queue limits:**
+  - capacity: at most 16 nodes per job and walltime <= 168 h. Each user gets
+    `max_queued=5` and `max_run=2`, and held jobs count.
+  - prod: at least 256 nodes per job.
+  - debug-scaling: up to 256 nodes and 1 h; 1 running plus 1 queued job.
+  - A site hook refuses `qalter` of walltime or size.
+  - While 5 jobs are queued, an automatic successor qsub is rejected.
+- **World size is fixed per stage:** dataloader resharding is unsupported, so a
+  stage keeps its world size until it finishes. `train()` refuses to resume a run
+  on a different world size than the one in its `launch_topology`.
+
+## Packed prod jobs (`prolong_wave.py ROOT run --packed`, 2026-12-16)
+
+One large PBS job runs many slots of a fixed-schedule root at once.
+
+- **Plan fields:**
+  - `stage_nodes` sets nodes per slot by stage tag (4/8/16/32/64) and falls back to
+    `slot_nodes`. 32 and 64 exist only for packed jobs.
+  - `packed` is `{"queue", "nodes", "walltime", "slots": [priority order]}`.
+  - Tokens/step are unchanged; only GAS changes (20B 128K at 64 nodes: FSDP 32, GAS 1).
+- **Submitting:**
+  - `qsub -q prod -l select=256 -l walltime=12:00:00 -v PROLONG_WAVE_ROOT=ROOT,PROLONG_WAVE_PACKED=1 job_prolong_wave.sh`.
+  - `PROLONG_WAVE_DRY_SUCCESSOR=1` records the successor qsub instead of running it.
+- **Slot selection:** slot state comes from each run's `result.json`. A leg
+  launches the started slots first, then new slots in plan order while hosts
+  remain; the rest are deferred.
+- **Backfill:** when a slot finishes clean, its hosts start deferred slots,
+  provided at least 40 min remain. Hosts of failed slots stay idle for the rest
+  of that leg.
+- **Continuation:** pending slots continue in one `afterok` successor with the
+  same queue, nodes and walltime.
+- **Exclusivity:** the packed job holds `logs/packed.lock` and the locks of the
+  groups it covers. A capacity group job refuses slots that are listed in `packed`.
+- **No ProLong handoff:** packed jobs never hand off to ProLong.
+- **Receipts:** `allocation-packed-JOB.json`, `summary-packed[-JOB].json` (exit
+  codes, backfilled/deferred/pending/failed slots, `next_job`), `logs/slot{NN}-JOB.{log,hosts}`.
+- **Pre-test:** `experiments/pg19_packed_pretest_20261216`, job 9218468
+  (debug-scaling, 144 nodes, 1 h, dry successor).
+  - Launched slots and nodes per slot: YaRN 20B 128K (64), YaRN 20B 64K (32),
+    YaRN 20B 32K (16), LongRoPE 20B 16K (16), and both 2B 16K slots (4 each).
+  - LongRoPE 20B 128K should stay deferred.
+  - It measures 20B s/step at these sizes before the production layout is fixed.
+
+## Required trainer fixes (both trainers)
+
+1. **8 ppn barrier (2026-12-11).** The rank-0-first tokenizer load uses
+   `torch.distributed.barrier(device_ids=[self.device.index])`. A bare barrier picked
+   `xpu:(rank % 12)`, which is wrong at 8 ppn: it created an extra communicator, and
+   the DCP HF-load all_gather hung.
+2. **TP-Partial grad race (2026-12-12/13).** `AGPT_FSDP_TP_SYNC=pre`
+   (`torchtitan/tools/fsdp_tp_sync.py`, set by `prolong_serial.training_command`)
+   calls `torch.xpu.synchronize()` before FSDP2 redistributes the TP-Partial norm
+   grads. Without it, the 2-rank XCCL all-reduce can read the partner's grad before
+   its kernel finishes. That left garbage in `attention_norm` grads at steps 1-2
+   (15/36 runs), and every earlier TP2+SP run had ~1% TP-partner divergence afterwards.
+   The fix costs +0.4 s/step. Evidence: `diagnostics/step1_inf_20261211/`.
+3. **No trainer time limit (2026-12-16).** `training.max_duration_hours` is removed
+   from `configs.py` and `trainer.py`. Its default of 4.0 was never overridden: it
+   stopped g0's 11 h leg at 4.01 h, and both slots ended failed. Legs now end only
+   at the PBS deadline, through `timeout`. Passing `--training.max_duration_hours` is
+   now an argument error. Backups: `*.bak_20261216_maxduration`.
+4. **Handoff with a purged cache job (2026-12-13).** `finished_job_status()` treats
+   `qstat: Unknown Job Id` as finished. A purged cache job is accepted only if
+   `CACHE_READY.json` names that exact job.
+
+Diagnostic switches stay off in production: `AGPT_GRAD_PROBE`, `AGPT_GRAD_DIAG`,
+`AGPT_LOSS_DIAG`, `AGPT_NAN_DIAG`, `AGPT_DIAGNOSTIC_STOP_STEP`,
+`AGPT_DIAGNOSTIC_SAVE_INITIAL_DCP`.
+
+## 20B measurements (2026-12-13..16)
+
+- **Step time** on 4 nodes x 8 ppn (job 9198653):
+  - 550 / 680 / 1206 / ~1755 s per step at 16K / 32K / 64K / 128K.
+  - A DCP save takes 15-35 s (~232 GB each). HF load takes 7-9 min.
+  - Peak memory is 34-36 GiB at 16K-64K.
+- **128K memory:**
+  - It runs out of memory in step 2 on 4 nodes.
+  - It fits on 8 nodes with the default CE (job 9199036): 53.8 GiB (84%), ~890 s/step.
+  - Chunked CE (`agpt_20b_yarn_chunkedce`) gives NaN loss and grads from step 1, so do not use it.
+- **HF loading:** concurrent 20B HF loads are slow: 451 s, against 128 s for a
+  load running alone (job 9214224). Stripe count has not been shown to matter.
+- **Bad node:** node `x4615c2s6b0n0` (GPU tiles 0-3) produced a NaN in November
+  (job 9110261); avoid it.
+
+## LongRoPE method
+
+- **Frequencies:** non-retained positions use
+  `inv_freq[i] = 1 / (factor[i] * theta^(2i/head_dim))`. theta is 50000 for 2B and
+  500000 for 20B; head_dim is 128, with 64 factors. At 128K the extension ratio is
+  16 and the amplitude is `sqrt(1 + log 16 / log 8192)`.
+- **Retained prefix:** positions `p < retained_tokens` use original RoPE frequency
+  and amplitude. The prefix length (0, 1, 4, 16, 64 or 256) is searched jointly with
+  monotone factors in [1, 16]: population 8, 8 generations, seed 1234, 2 elites.
+  Short factors stay 1. This is a bounded search, not the paper's full recipe.
+- **Search calibration:** PG19 validation, using four long books re-tokenized for
+  each source model. Each profile is bound to the source fingerprint and the search
+  settings. The search runs on one node.
+- **Runtime compatibility:** stock HF/vLLM LongRoPE ignores retained tokens.
+  - Load exports only with `runtime/modeling_longrope.py` (`trust_remote_code=True`)
+    or with vLLM `worker_cls=longrope_vllm.RetainedXPUWorker`.
+  - Never use plain `LlamaForCausalLM` or the default vLLM worker.
+  - `verify.py` checks the training caches against the HF implementation.
+  - vLLM uses short factors for serving caps <= 8192.
+
+## Data
+
+- **PG19:** the local train split, as flat `data/train-*.parquet`. It is a
+  disk-backed map-style dataset, so resume restores the exact position.
+- **ProLong-512K (current conversion):**
+  - Upstream is MDS of Llama-3 token IDs (~31B tokens), revision `0bb2becd`.
+  - `prepare_data.py` decodes the documents with the Llama-3 tokenizer and writes
+    text parquet. Training re-encodes that text with the aGPT tokenizer; never
+    feed source IDs directly.
+  - Held-out is a fixed ~1% of documents: SHA256(text) % 100 == 0, deduplicated,
+    never used in training.
+  - Malformed records and empty documents are excluded and logged.
+  - All 12 subsets are required.
+  - `.venv-data` (Transformers < 5) is for data work only.
+- **Data order:**
+  - One shared seed (`experiments/SHARED_DATA_SEED.json`) is used for every method,
+    model and stage. Each run records it in `SAMPLING.json` and passes it as `AGPT_DATA_SEED`.
+  - The order is a global permutation without replacement, with a per-rank
+    reshuffle at each epoch. Resume restores the position and checks the seed.
+  - The model RNG is `--debug.seed 1234`.
+  - Legacy unseeded PG19 runs keep their original order.
+- **Exact loss-token budget:** `AGPT_LOSS_TOKEN_BUDGET` works only with PP1 and
+  GAS1. The fixed 400-step schedule does not use it.
+- **Attention across documents:** positions reset at document boundaries. This is
+  not ProLong's block-diagonal attention recipe.
+
+## Environment, tests, evaluation
+
+```bash
+module load frameworks/2026.1.0
+P=/lus/flare/projects/datascience/seonghapark/venv/bin/python
+PYTHONPATH=$PWD/runtime $P -m pytest -q test_prolong_wave.py
+PYTHONPATH="$PWD/runtime:$PWD/runtime/xpu_torchtitan/torchtitan_repo" \
+  $P -m unittest test_longrope test_retained_prolong
+/lus/flare/projects/datascience/seonghapark/llm_evaluation/.venv-post2b/bin/python \
+  -m unittest test_vllm_longrope
+```
+
+- Running `test_pg19_post50` before `test_longrope` in one process gives two
+  failures; each passes when run on its own.
+- `evaluation/prepare.py EXPERIMENT_ROOT` prepares the evaluation plans without
+  submitting them. They cover the standard 8 tasks, LongBench 4, RULER 13, MMLU
+  5-shot, and ProLong held-out token PPL at 4K-128K. Token PPL is
+  `exp(total NLL / total target tokens)`. Submitting evaluation requires approval.
+
+## Earlier experiments (superseded; details in the backup)
+
+| Date | Root (controller) | Outcome |
+|---|---|---|
+| 2026-11-09 | `pg19_post50` (`pg19_post50.py`) | Serial 14-stage LongRoPE PG19 sweep on 16-node capacity; kept |
+| 2026-11-20 | `pg19_post50_unseeded`, `pg19_post50_parallel400` | Stopped; checkpoints deleted |
+| 2026-11-20 | `pg19_longrope_seeded`, `pg19_yarn_seeded` (`pg19_parallel.py`) | debug-scaling, 10- then 16-node slots. 20B 64K reduce-scatter hang (traces in `diagnostics/rs_*`) |
+| 2026-11-24 | `pg19_longrope_seeded_restart32_20261124` | 20B restart on 32-node slots; validated only |
+| 2026-11-25 | `pg19_capacity_4x16_400_20261125` | Failed 8/8 before step 1 (fix 1) |
+| 2026-12-11..12 | `pg19_verify_2b16k_20261211`, `pg19_verify_2b16k_tpsync_20261212` | Single-slot verification of fixes 1-2 |
+| never submitted | `prolong128k` (`runtime/post50.py`), `yarn_prolong_post50` (`yarn_post50.py`), `post50` | Prepared only |
+
+## Sources
+
+- [LongRoPE paper (ICML 2024)](https://arxiv.org/abs/2402.13753)
+- [Official retained-token implementation, pinned](https://github.com/microsoft/LongRoPE/blob/3bf9249acd651fab055903e43aa5bb4f6514c4c7/rope/longrope.py)
+- [ProLong-512K dataset](https://huggingface.co/datasets/princeton-nlp/prolong-data-512K)
+- [ProLong document indices / training loader, pinned](https://github.com/princeton-nlp/ProLong/blob/499fa2994fa727b4c8b53b706ccd5c23f77d7f89/training/dataset.py)
+- [ProLong paper](https://arxiv.org/abs/2410.02660)
+
+Algorithms were implemented locally; Microsoft code was inspected, not copied.
+The TorchTitan snapshot keeps its license.
