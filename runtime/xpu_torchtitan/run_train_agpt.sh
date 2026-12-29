@@ -438,7 +438,7 @@ export DATASET_PATH="${DATASET_PATH:-$AGPT_DATASET_PATH}"
 export TRAINING_STEPS="$AGPT_TRAINING_STEPS"
 export SEQ_LEN="$AGPT_SEQ_LEN"
 export LOG_DIR="$LOG_DIR"
-export CKPT_FOLDER="$AGPT_CKPT_DIR"
+export CKPT_FOLDER="${CKPT_FOLDER:-$AGPT_CKPT_DIR}"
 # The calculator decides these; forward them so they reach the training
 # command instead of only appearing in the summary. Caller env still wins.
 export OPTIMIZER_NAME="${OPTIMIZER_NAME:-$AGPT_OPTIMIZER}"

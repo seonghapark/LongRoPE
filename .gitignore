@@ -5,7 +5,9 @@ outputs/
 *.gguf
 *.safetensors
 examples/
-run.log
+*.log
+*.jsonl
+*.tsv
 resource_metrics*/
 core.*
 *.o*
@@ -16,8 +18,11 @@ osexit*/
 *stall*/
 *smoke*/
 stall*
+verify*
 *valid*/
 post*/
 inductor_iso_2026*/
 *.py.*
 experiment*/
+.venv-data/
+diagnostics/
